@@ -1,0 +1,14 @@
+# Hasil makepkg
+src/
+pkg/
+*.pkg.tar.*
+*.deb
+*-LICENSE
+
+# Hasil workflow build
+dist/
+repo/
+.build.sh
+.build-user.sh
+latest.json
+upstream.deb

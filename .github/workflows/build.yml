@@ -1,0 +1,276 @@
+name: Build & publish open-codesign-repo
+
+on:
+  schedule:
+    - cron: '53 */4 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Paksa build ulang meskipun versi sudah sama'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: open-codesign-repo
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: OpenCoworkAI/open-codesign
+  REPO_NAME: open-codesign-repo
+  RELEASE_TAG: repo
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout branch main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Cek versi rilis stable upstream
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE_BUILD: ${{ inputs.force || false }}
+        run: |
+          set -euo pipefail
+
+          # releases/latest otomatis hanya mengambil rilis stable (mengabaikan prerelease/nightly)
+          gh api "repos/${UPSTREAM}/releases/latest" > latest.json
+
+          tag=$(jq -r '.tag_name' latest.json)
+          deb=$(jq -r '[.assets[].name | select(test("^open-codesign-.*-x64[.]deb$"))] | first // empty' latest.json)
+          if [[ -z "$deb" ]]; then
+            echo "::error::Tidak ada asset open-codesign-*-x64.deb di rilis ${tag}"
+            exit 1
+          fi
+
+          version=$(printf '%s' "$deb" | sed -E 's/^open-codesign-(.*)-x64\.deb$/\1/')
+          url="https://github.com/${UPSTREAM}/releases/download/${tag}/${deb}"
+          license_url="https://raw.githubusercontent.com/${UPSTREAM}/${tag}/LICENSE"
+
+          # GitHub menyediakan digest sha256 pada asset rilis. Kalau tidak ada,
+          # unduh file untuk dihash manual.
+          digest=$(jq -r --arg n "$deb" '.assets[] | select(.name == $n) | .digest // empty' latest.json)
+          if [[ -n "$digest" ]]; then
+            sha="${digest#sha256:}"
+          else
+            echo 'digest tidak tersedia, mengunduh .deb untuk dihash'
+            curl -fsSL --retry 3 -o upstream.deb "$url"
+            sha=$(sha256sum upstream.deb | awk '{print $1}')
+            rm -f upstream.deb
+          fi
+
+          license_sha=$(curl -fsSL --retry 3 "$license_url" | sha256sum | awk '{print $1}')
+
+          current=$(sed -n 's/^pkgver=//p' PKGBUILD | head -n1)
+
+          # Self-healing: kalau PKGBUILD sudah versi terbaru tetapi asset atau entri DB
+          # belum pernah terbit di release "repo", tetap lanjut build.
+          published=false
+          if assets_json=$(gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" --json assets 2>/dev/null); then
+            if jq -r '.assets[].name' <<< "$assets_json" | grep -qE "^open-codesign-bin-${current}-[0-9]+-.*\.pkg\.tar\.zst$"; then
+              db_url=$(jq -r --arg n "${REPO_NAME}.db.tar.gz" '.assets[] | select(.name == $n) | .url // empty' <<< "$assets_json")
+              if [[ -n "$db_url" ]] && curl -fsSL --retry 3 "$db_url" | tar -tzf - | grep -qE "^open-codesign-bin-${current}-[0-9]+/desc$"; then
+                published=true
+              fi
+            fi
+          fi
+
+          {
+            echo "tag=${tag}"
+            echo "version=${version}"
+            echo "url=${url}"
+            echo "sha=${sha}"
+            echo "license_url=${license_url}"
+            echo "license_sha=${license_sha}"
+            echo "current=${current}"
+          } >> "$GITHUB_OUTPUT"
+
+          if [[ "$FORCE_BUILD" != "true" && "$version" == "$current" && "$published" == "true" ]]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Sudah up to date (${version}) dan paket sudah terbit. Skip."
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "Perlu build: PKGBUILD=${current}, upstream=${version}, published=${published}, force=${FORCE_BUILD}"
+          fi
+
+      - name: Update PKGBUILD (pkgver, pkgrel, source, sha256sums)
+        if: steps.check.outputs.changed == 'true'
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+          URL: ${{ steps.check.outputs.url }}
+          SHA: ${{ steps.check.outputs.sha }}
+          LICENSE_URL: ${{ steps.check.outputs.license_url }}
+          LICENSE_SHA: ${{ steps.check.outputs.license_sha }}
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          pkgbuild = Path("PKGBUILD")
+          text = pkgbuild.read_text(encoding="utf-8")
+
+          version = os.environ["VERSION"]
+          url = os.environ["URL"]
+          sha = os.environ["SHA"]
+          license_url = os.environ["LICENSE_URL"]
+          license_sha = os.environ["LICENSE_SHA"]
+
+          text, n_ver = re.subn(r"^pkgver=.*$", f"pkgver={version}", text, count=1, flags=re.M)
+          text, n_rel = re.subn(r"^pkgrel=.*$", "pkgrel=1", text, count=1, flags=re.M)
+
+          pkgver_var = "$" + "{pkgver}"
+          pkgname_var = "$" + "{pkgname}"
+
+          new_source = (
+              "source=(\n"
+              f'  "open-codesign-{pkgver_var}-x64.deb::{url}"\n'
+              f'  "{pkgname_var}-{pkgver_var}-LICENSE::{license_url}"\n'
+              ")"
+          )
+          new_sums = (
+              "sha256sums=(\n"
+              f"  '{sha}'\n"
+              f"  '{license_sha}'\n"
+              ")"
+          )
+
+          text, n_src = re.subn(r"(?ms)^source=\(.*?^\)", new_source, text, count=1)
+          text, n_sum = re.subn(r"(?ms)^sha256sums=\(.*?^\)", new_sums, text, count=1)
+
+          assert (n_ver, n_rel, n_src, n_sum) == (1, 1, 1, 1), (
+              f"Gagal update PKGBUILD: {(n_ver, n_rel, n_src, n_sum)}"
+          )
+          pkgbuild.write_text(text, encoding="utf-8")
+          PY
+
+          grep -n -E '^(pkgver|pkgrel)=' PKGBUILD
+          sed -n '/^source=(/,/^)/p' PKGBUILD
+          sed -n '/^sha256sums=(/,/^)/p' PKGBUILD
+
+      - name: Build di container archlinux:base-devel (user non-root) + repo-add
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+
+          mkdir -p dist
+
+          # Script yang jalan sebagai root di container: siapkan user non-root.
+          cat > .build.sh <<'ROOT_SCRIPT'
+          set -euo pipefail
+          pacman -Syu --noconfirm --needed ca-certificates fakeroot
+          getent group "$HOST_GID" >/dev/null || groupadd -g "$HOST_GID" builder
+          id builder >/dev/null 2>&1 || useradd -m -u "$HOST_UID" -g "$HOST_GID" builder
+          chown -R "$HOST_UID:$HOST_GID" /work
+          su builder -s /bin/bash -c 'export HOME=/home/builder; bash /work/.build-user.sh'
+          ROOT_SCRIPT
+
+          # Script makepkg + repo-add. UID builder disamakan dengan user runner
+          # supaya hasil build bisa dibaca/di-upload dari host.
+          cat > .build-user.sh <<'USER_SCRIPT'
+          set -euo pipefail
+          cd /work
+
+          # --nodeps: dependency runtime tidak perlu terpasang saat build,
+          # karena paket ini hanya membongkar biner .deb yang sudah jadi.
+          makepkg --noconfirm --clean --nodeps
+
+          mkdir -p repo
+          mv ./*.pkg.tar.zst repo/
+          cd repo
+
+          # Membuat <repo>.db.tar.gz dan <repo>.files.tar.gz sekaligus
+          repo-add "$REPO_NAME.db.tar.gz" ./*.pkg.tar.zst
+
+          # GitHub Releases tidak menyimpan symlink. Timpa symlink .db dan
+          # .files dengan salinan isi file .tar.gz masing-masing.
+          for link in "$REPO_NAME.db" "$REPO_NAME.files"; do
+            if [ -L "$link" ]; then
+              cp -L "$link" "$link.tmp"
+              mv -f "$link.tmp" "$link"
+            fi
+          done
+
+          cp -L ./*.pkg.tar.zst ../dist/
+          cp -L "$REPO_NAME.db" "$REPO_NAME.db.tar.gz" \
+                "$REPO_NAME.files" "$REPO_NAME.files.tar.gz" ../dist/
+          USER_SCRIPT
+
+          chmod +x .build.sh .build-user.sh
+
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/work" \
+            -w /work \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            -e REPO_NAME="$REPO_NAME" \
+            archlinux:base-devel \
+            bash /work/.build.sh
+
+          sudo chown -R "$(id -u):$(id -g)" dist repo 2>/dev/null || true
+          ls -lh dist
+
+      - name: Commit PKGBUILD ke branch main
+        if: steps.check.outputs.changed == 'true'
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add PKGBUILD
+
+          if git diff --cached --quiet; then
+            echo 'PKGBUILD tidak berubah, tidak ada commit.'
+          else
+            git commit -m "chore: bump open-codesign-bin to ${VERSION}"
+            git push origin HEAD:main
+          fi
+
+      - name: Upload ke release "repo" (tag tetap)
+        if: steps.check.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          if ! gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" \
+              -R "$GITHUB_REPOSITORY" \
+              --title "$RELEASE_TAG" \
+              --target main \
+              --notes "Database dan paket pacman untuk ${REPO_NAME}. Tag ini sengaja tetap agar URL di pacman.conf tidak berubah."
+          fi
+
+          # Nama paket mengandung versi, jadi asset lama tidak akan tertimpa
+          # oleh --clobber. Hapus dulu paket versi lama dari release ini.
+          old_assets=$(gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' \
+            | grep -E '\.pkg\.tar\.zst$' || true)
+          if [[ -n "$old_assets" ]]; then
+            while IFS= read -r asset; do
+              echo "Menghapus asset lama: ${asset}"
+              gh release delete-asset "$RELEASE_TAG" "$asset" -R "$GITHUB_REPOSITORY" -y
+            done <<< "$old_assets"
+          fi
+
+          # Nama database (.db, .files, .tar.gz) sama setiap build -> ditimpa.
+          gh release upload "$RELEASE_TAG" \
+            -R "$GITHUB_REPOSITORY" \
+            dist/*.pkg.tar.zst \
+            "dist/${REPO_NAME}.db" \
+            "dist/${REPO_NAME}.db.tar.gz" \
+            "dist/${REPO_NAME}.files" \
+            "dist/${REPO_NAME}.files.tar.gz" \
+            --clobber
+
+          echo "Selesai. https://github.com/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}"
