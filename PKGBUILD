@@ -30,8 +30,8 @@ optdepends=(
 options=('!strip' '!debug')
 noextract=("open-codesign-${pkgver}-x64.deb")
 source=(
-  "open-codesign-${pkgver}-x64.deb::https://github.com/OpenCoworkAI/open-codesign/releases/download/v${pkgver}/open-codesign-${pkgver}-x64.deb"
-  "${pkgname}-${pkgver}-LICENSE::https://raw.githubusercontent.com/OpenCoworkAI/open-codesign/v${pkgver}/LICENSE"
+  "open-codesign-${pkgver}-x64.deb::https://github.com/OpenCoworkAI/open-codesign/releases/download/v0.4.0/open-codesign-0.4.0-x64.deb"
+  "${pkgname}-${pkgver}-LICENSE::https://raw.githubusercontent.com/OpenCoworkAI/open-codesign/v0.4.0/LICENSE"
 )
 sha256sums=(
   '2fa5fe93ec5f7a6c45e476c8bf516465e039a2820ca4457dc95840e327969891'
