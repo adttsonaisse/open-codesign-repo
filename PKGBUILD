@@ -2,7 +2,7 @@
 # Repack dari .deb resmi upstream. Tidak memakai debtap dan tidak build dari source.
 
 pkgname=open-codesign-bin
-pkgver=0.4.0
+pkgver=0.5.0
 pkgrel=1
 pkgdesc='Prompt-to-design desktop app for HTML prototypes, slide decks, and marketing assets (repack dari .deb resmi Open CoDesign)'
 arch=('x86_64')
@@ -30,11 +30,11 @@ optdepends=(
 options=('!strip' '!debug')
 noextract=("open-codesign-${pkgver}-x64.deb")
 source=(
-  "open-codesign-${pkgver}-x64.deb::https://github.com/OpenCoworkAI/open-codesign/releases/download/v0.4.0/open-codesign-0.4.0-x64.deb"
-  "${pkgname}-${pkgver}-LICENSE::https://raw.githubusercontent.com/OpenCoworkAI/open-codesign/v0.4.0/LICENSE"
+  "open-codesign-${pkgver}-x64.deb::https://github.com/OpenCoworkAI/open-codesign/releases/download/v0.5.0/open-codesign-0.5.0-x64.deb"
+  "${pkgname}-${pkgver}-LICENSE::https://raw.githubusercontent.com/OpenCoworkAI/open-codesign/v0.5.0/LICENSE"
 )
 sha256sums=(
-  '2fa5fe93ec5f7a6c45e476c8bf516465e039a2820ca4457dc95840e327969891'
+  'b7b09e2075b61248a09d0c506abd73106ca93017c9f7162488f359e843795a0b'
   'b237bbed868a994070382dbe91b21e37bd3df8110490d351fc98892fe3d847e2'
 )
 
